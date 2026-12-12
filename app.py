@@ -1,347 +1,507 @@
-﻿import os
-import sqlite3
-from flask import Flask, render_template, request, jsonify, send_file
+"""Family Tree Heritage Explorer - Flask + MongoDB Backend."""
+
+from __future__ import annotations
+
 import io
 import json
+import os
+import re
+from typing import Any
+
+from flask import Flask, jsonify, render_template, request, send_file
+from pymongo.errors import PyMongoError
+
+from db import (
+    DatabaseUnavailableError,
+    build_member_document,
+    check_health,
+    ensure_indexes,
+    find_relationship_path,
+    get_db,
+    get_next_member_id,
+    init_db,
+    is_spouse_relation,
+    load_sample_data,
+    migrate_from_sqlite,
+    parse_flexible_date,
+    resolve_smart_related_id,
+    serialize_member,
+    sync_member_sequence,
+    would_create_cycle,
+)
 
 app = Flask(__name__)
-DB_PATH = os.path.join(os.path.dirname(__file__), "family_tree.db")
-SQL_SCHEMA_PATH = os.path.join(os.path.dirname(__file__), "database.sql")
 
-def get_db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
 
-def init_db(load_sample_if_empty=True):
-    conn = get_db()
-    cursor = conn.cursor()
-    
-    # Create members table if not exists
-    cursor.execute("""
-    CREATE TABLE IF NOT EXISTS members (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        name TEXT NOT NULL,
-        gender TEXT NOT NULL CHECK(gender IN ('Male', 'Female', 'Other')),
-        relation TEXT NOT NULL,
-        dob TEXT,
-        dod TEXT,
-        alive INTEGER DEFAULT 1,
-        related_id INTEGER,
-        photo_url TEXT DEFAULT '',
-        bio TEXT DEFAULT '',
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        FOREIGN KEY (related_id) REFERENCES members(id) ON DELETE SET NULL
-    );
-    """)
-    
-    cursor.execute("CREATE INDEX IF NOT EXISTS idx_members_related_id ON members(related_id);")
-    cursor.execute("CREATE INDEX IF NOT EXISTS idx_members_relation ON members(relation);")
-    conn.commit()
+def _require_db():
+    """Return an initialized MongoDB database handle or raise DatabaseUnavailableError."""
+    try:
+        db = get_db()
+        ensure_indexes(db)
+        return db
+    except PyMongoError as exc:
+        raise DatabaseUnavailableError(
+            "Cannot connect to MongoDB. Ensure MongoDB server is running on MONGO_URI."
+        ) from exc
 
-    # Check if empty, load sample data
-    cursor.execute("SELECT COUNT(*) as count FROM members")
-    count = cursor.fetchone()["count"]
-    
-    if count == 0 and load_sample_if_empty:
-        if os.path.exists(SQL_SCHEMA_PATH):
-            with open(SQL_SCHEMA_PATH, "r", encoding="utf-8") as f:
-                schema_sql = f.read()
-                try:
-                    cursor.executescript(schema_sql)
-                    conn.commit()
-                except Exception as e:
-                    print(f"Error loading initial sample data: {e}")
 
-    conn.close()
+def _parse_related_id(raw_value: Any) -> int | None:
+    if raw_value in ("", None, "null"):
+        return None
+    try:
+        return int(raw_value)
+    except (ValueError, TypeError):
+        return None
 
-# Initialize DB on startup
+
+def _validate_dates(dob_raw: Any, dod_raw: Any) -> str | None:
+    _, dob_dt = parse_flexible_date(dob_raw)
+    _, dod_dt = parse_flexible_date(dod_raw)
+    if dob_dt and dod_dt and dod_dt < dob_dt:
+        return "Date of death cannot be earlier than date of birth."
+    return None
+
+
+def _compute_generations(members: list[dict[str, Any]]) -> int:
+    """Compute generation depth across all members."""
+    if not members:
+        return 0
+    by_id = {m["id"]: m for m in members}
+    memo: dict[int, int] = {}
+
+    def depth(mid: int, seen: set[int]) -> int:
+        if mid in memo:
+            return memo[mid]
+        if mid in seen:
+            return 1
+        seen.add(mid)
+        m = by_id.get(mid)
+        if not m:
+            return 1
+        rid = m.get("related_id")
+        if rid is None or rid not in by_id:
+            res = 1
+        elif is_spouse_relation(m.get("relation")):
+            res = depth(rid, seen)
+        else:
+            res = 1 + depth(rid, seen)
+        memo[mid] = res
+        return res
+
+    return max(depth(m["id"], set()) for m in members)
+
+
+@app.errorhandler(DatabaseUnavailableError)
+def handle_db_unavailable(err: DatabaseUnavailableError):
+    return jsonify({"success": False, "message": str(err), "db_error": True}), 503
+
+
+@app.errorhandler(PyMongoError)
+def handle_pymongo_error(err: PyMongoError):
+    return jsonify({"success": False, "message": f"Database error: {err}", "db_error": True}), 503
+
+
+# Initialize MongoDB on startup (safe if MongoDB isn't up yet)
 init_db(load_sample_if_empty=True)
+
 
 @app.route("/")
 def index():
     return render_template("index.html")
 
+
+@app.route("/api/health", methods=["GET"])
+def health_check():
+    status = check_health()
+    code = 200 if status.get("connected") else 503
+    return jsonify({"success": bool(status.get("connected")), **status}), code
+
+
 @app.route("/api/members", methods=["GET"])
 def get_members():
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM members ORDER BY id ASC")
-    rows = cursor.fetchall()
-    members = [dict(row) for row in rows]
-    conn.close()
+    db = _require_db()
+    query: dict[str, Any] = {}
+
+    q = (request.args.get("q") or "").strip()
+    if q:
+        safe_q = re.escape(q)
+        query["$or"] = [
+            {"name": {"$regex": safe_q, "$options": "i"}},
+            {"relation": {"$regex": safe_q, "$options": "i"}},
+            {"occupation": {"$regex": safe_q, "$options": "i"}},
+            {"location": {"$regex": safe_q, "$options": "i"}},
+            {"bio": {"$regex": safe_q, "$options": "i"}},
+        ]
+
+    gender = (request.args.get("gender") or "").strip()
+    if gender in ("Male", "Female", "Other"):
+        query["gender"] = gender
+
+    alive_param = request.args.get("alive")
+    if alive_param in ("0", "1"):
+        query["alive"] = int(alive_param)
+
+    sort_key = request.args.get("sort", "id")
+    sort_spec = [("id", 1)]
+    if sort_key == "name":
+        sort_spec = [("name", 1), ("id", 1)]
+    elif sort_key == "dob":
+        sort_spec = [("dob_date", 1), ("id", 1)]
+    elif sort_key == "recent":
+        sort_spec = [("updated_at", -1), ("id", -1)]
+
+    docs = list(db.members.find(query).sort(sort_spec))
+    members = [serialize_member(doc) for doc in docs]
     return jsonify({"success": True, "members": members})
 
+
 @app.route("/api/members/<int:member_id>", methods=["GET"])
-def get_member(member_id):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM members WHERE id = ?", (member_id,))
-    row = cursor.fetchone()
-    conn.close()
-    if not row:
+def get_member(member_id: int):
+    db = _require_db()
+    doc = db.members.find_one({"id": member_id})
+    if not doc:
         return jsonify({"success": False, "message": "Member not found"}), 404
-    return jsonify({"success": True, "member": dict(row)})
+    return jsonify({"success": True, "member": serialize_member(doc)})
+
 
 @app.route("/api/members", methods=["POST"])
 def add_member():
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     name = (data.get("name") or "").strip()
-    gender = data.get("gender") or "Male"
-    relation = (data.get("relation") or "Member").strip()
-    dob = (data.get("dob") or "").strip()
-    dod = (data.get("dod") or "").strip()
-    alive = int(data.get("alive", 1))
-    related_id = data.get("related_id")
-    photo_url = (data.get("photo_url") or "").strip()
-    bio = (data.get("bio") or "").strip()
-
     if not name:
         return jsonify({"success": False, "message": "Name is required"}), 400
 
-    if related_id in ("", None, "null"):
+    date_err = _validate_dates(data.get("dob"), data.get("dod"))
+    if date_err:
+        return jsonify({"success": False, "message": date_err}), 400
+
+    db = _require_db()
+    relation = (data.get("relation") or "Member").strip()
+    related_id = _parse_related_id(data.get("related_id"))
+
+    if related_id is not None and not db.members.find_one({"id": related_id}):
         related_id = None
-    else:
-        try:
-            related_id = int(related_id)
-        except (ValueError, TypeError):
-            related_id = None
 
-    conn = get_db()
-    cursor = conn.cursor()
+    resolved_related_id = resolve_smart_related_id(db, relation, related_id)
+    new_id = get_next_member_id(db)
 
-    # Smart link processing:
-    if related_id is not None:
-        cursor.execute("SELECT * FROM members WHERE id = ?", (related_id,))
-        related_row = cursor.fetchone()
+    doc = build_member_document(data, new_id, resolved_related_id)
+    db.members.insert_one(doc)
 
-        if related_row:
-            rel_lower = relation.lower().strip()
-            
-            # If adding Son-in-law and related person is parent with a daughter, auto-link to daughter
-            if rel_lower in ("son-in-law", "son in law"):
-                if related_row["relation"].lower() == "daughter" or related_row["gender"] == "Female":
-                    related_id = related_row["id"]
-                else:
-                    cursor.execute("""
-                        SELECT id FROM members 
-                        WHERE related_id = ? AND (LOWER(relation) = 'daughter' OR gender = 'Female')
-                        LIMIT 1
-                    """, (related_id,))
-                    d_row = cursor.fetchone()
-                    if d_row:
-                        related_id = d_row["id"]
+    # If adding Father or Mother to an existing root member who has no parent yet,
+    # attach the new parent above the existing root member.
+    if relation in ("Father", "Mother") and resolved_related_id is not None:
+        child_doc = db.members.find_one({"id": resolved_related_id})
+        if child_doc and child_doc.get("related_id") is None:
+            db.members.update_one(
+                {"id": resolved_related_id},
+                {"$set": {"related_id": new_id}},
+            )
+            db.members.update_one(
+                {"id": new_id},
+                {"$set": {"related_id": None}},
+            )
 
-            # If adding Daughter-in-law and related person is parent with a son, auto-link to son
-            elif rel_lower in ("daughter-in-law", "daughter in law"):
-                if related_row["relation"].lower() == "son" or related_row["gender"] == "Male":
-                    related_id = related_row["id"]
-                else:
-                    cursor.execute("""
-                        SELECT id FROM members 
-                        WHERE related_id = ? AND (LOWER(relation) = 'son' OR gender = 'Male')
-                        LIMIT 1
-                    """, (related_id,))
-                    s_row = cursor.fetchone()
-                    if s_row:
-                        related_id = s_row["id"]
+    created = db.members.find_one({"id": new_id})
+    return (
+        jsonify(
+            {
+                "success": True,
+                "member": serialize_member(created),
+                "message": "Member added successfully",
+            }
+        ),
+        201,
+    )
 
-            # If adding Brother or Sister, connect to the same parent
-            elif rel_lower in ("brother", "sister"):
-                if related_row["related_id"] is not None:
-                    related_id = related_row["related_id"]
-
-    cursor.execute("""
-        INSERT INTO members (name, gender, relation, dob, dod, alive, related_id, photo_url, bio)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    """, (name, gender, relation, dob, dod, alive, related_id, photo_url, bio))
-    
-    new_id = cursor.lastrowid
-
-    # If adding Father or Mother to an existing root person who had no parent:
-    if relation in ("Father", "Mother") and related_id is not None:
-        cursor.execute("SELECT related_id FROM members WHERE id = ?", (related_id,))
-        child_row = cursor.fetchone()
-        if child_row and child_row["related_id"] is None:
-            cursor.execute("UPDATE members SET related_id = ? WHERE id = ?", (new_id, related_id))
-            cursor.execute("UPDATE members SET related_id = NULL WHERE id = ?", (new_id,))
-
-    conn.commit()
-
-    cursor.execute("SELECT * FROM members WHERE id = ?", (new_id,))
-    new_member = dict(cursor.fetchone())
-    conn.close()
-
-    return jsonify({"success": True, "member": new_member, "message": "Member added successfully"}), 201
 
 @app.route("/api/members/<int:member_id>", methods=["PUT"])
-def update_member(member_id):
-    data = request.get_json() or {}
+def update_member(member_id: int):
+    data = request.get_json(silent=True) or {}
     name = (data.get("name") or "").strip()
-    gender = data.get("gender") or "Male"
-    relation = (data.get("relation") or "Member").strip()
-    dob = (data.get("dob") or "").strip()
-    dod = (data.get("dod") or "").strip()
-    alive = int(data.get("alive", 1))
-    related_id = data.get("related_id")
-    photo_url = (data.get("photo_url") or "").strip()
-    bio = (data.get("bio") or "").strip()
-
     if not name:
         return jsonify({"success": False, "message": "Name is required"}), 400
 
-    if related_id in ("", None, "null"):
-        related_id = None
-    else:
-        try:
-            related_id = int(related_id)
-            if related_id == member_id:
-                related_id = None  # Cannot relate to oneself
-        except (ValueError, TypeError):
-            related_id = None
+    date_err = _validate_dates(data.get("dob"), data.get("dod"))
+    if date_err:
+        return jsonify({"success": False, "message": date_err}), 400
 
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("""
-        UPDATE members 
-        SET name = ?, gender = ?, relation = ?, dob = ?, dod = ?, alive = ?, related_id = ?, photo_url = ?, bio = ?
-        WHERE id = ?
-    """, (name, gender, relation, dob, dod, alive, related_id, photo_url, bio, member_id))
-    conn.commit()
-
-    cursor.execute("SELECT * FROM members WHERE id = ?", (member_id,))
-    updated = cursor.fetchone()
-    conn.close()
-
-    if not updated:
+    db = _require_db()
+    existing = db.members.find_one({"id": member_id})
+    if not existing:
         return jsonify({"success": False, "message": "Member not found"}), 404
 
-    return jsonify({"success": True, "member": dict(updated), "message": "Member updated successfully"})
+    related_id = _parse_related_id(data.get("related_id"))
+    if related_id == member_id:
+        related_id = None
+    if related_id is not None and not db.members.find_one({"id": related_id}):
+        return jsonify({"success": False, "message": "Selected related person does not exist"}), 400
+
+    if would_create_cycle(db, member_id, related_id):
+        return (
+            jsonify(
+                {
+                    "success": False,
+                    "message": "This relationship would create a circular loop in the family tree.",
+                }
+            ),
+            400,
+        )
+
+    doc = build_member_document(
+        data,
+        member_id,
+        related_id,
+        existing_created_at=existing.get("created_at"),
+    )
+    db.members.replace_one({"id": member_id}, doc)
+    updated = db.members.find_one({"id": member_id})
+    return jsonify(
+        {
+            "success": True,
+            "member": serialize_member(updated),
+            "message": "Member updated successfully",
+        }
+    )
+
 
 @app.route("/api/members/<int:member_id>", methods=["DELETE"])
-def delete_member(member_id):
-    conn = get_db()
-    cursor = conn.cursor()
-    
-    # Delete member
-    cursor.execute("DELETE FROM members WHERE id = ?", (member_id,))
-    
-    # Set related_id to NULL for any children/spouses referencing deleted member
-    cursor.execute("UPDATE members SET related_id = NULL WHERE related_id = ?", (member_id,))
-    conn.commit()
-    conn.close()
+def delete_member(member_id: int):
+    db = _require_db()
+    target = db.members.find_one({"id": member_id})
+    if not target:
+        return jsonify({"success": False, "message": "Member not found"}), 404
 
-    return jsonify({"success": True, "message": "Member deleted successfully"})
+    # Find a surviving spouse so children stay connected to the family branch
+    surviving_spouse = None
+    if target.get("related_id") is not None and is_spouse_relation(target.get("relation")):
+        surviving_spouse = db.members.find_one({"id": target["related_id"]})
+    if not surviving_spouse:
+        candidates = list(db.members.find({"related_id": member_id}))
+        for c in candidates:
+            if is_spouse_relation(c.get("relation")):
+                surviving_spouse = c
+                break
+
+    db.members.delete_one({"id": member_id})
+
+    relinked_count = 0
+    if surviving_spouse:
+        spouse_id = int(surviving_spouse["id"])
+        # Re-link non-spouse dependents (children) to the surviving spouse
+        dependents = list(db.members.find({"related_id": member_id}))
+        for dep in dependents:
+            if is_spouse_relation(dep.get("relation")):
+                db.members.update_one({"id": dep["id"]}, {"$set": {"related_id": None}})
+            else:
+                db.members.update_one({"id": dep["id"]}, {"$set": {"related_id": spouse_id}})
+                relinked_count += 1
+        if surviving_spouse.get("related_id") == member_id:
+            db.members.update_one({"id": spouse_id}, {"$set": {"related_id": None}})
+    else:
+        db.members.update_many({"related_id": member_id}, {"$set": {"related_id": None}})
+
+    return jsonify(
+        {
+            "success": True,
+            "message": "Member deleted successfully",
+            "relinked_count": relinked_count,
+        }
+    )
+
 
 @app.route("/api/clear", methods=["POST"])
 def clear_tree():
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("DELETE FROM members")
-    cursor.execute("DELETE FROM sqlite_sequence WHERE name='members'")
-    conn.commit()
-    conn.close()
+    db = _require_db()
+    db.members.delete_many({})
+    sync_member_sequence(db, min_seq=0)
     return jsonify({"success": True, "message": "Family tree cleared successfully"})
+
 
 @app.route("/api/reset-sample", methods=["POST"])
 def reset_sample():
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("DELETE FROM members")
-    cursor.execute("DELETE FROM sqlite_sequence WHERE name='members'")
-    conn.commit()
+    db = _require_db()
+    count = load_sample_data(db)
+    return jsonify(
+        {
+            "success": True,
+            "message": f"Sample family tree ({count} members) loaded successfully",
+        }
+    )
 
-    if os.path.exists(SQL_SCHEMA_PATH):
-        with open(SQL_SCHEMA_PATH, "r", encoding="utf-8") as f:
-            schema_sql = f.read()
-            cursor.executescript(schema_sql)
-            conn.commit()
-    conn.close()
-    return jsonify({"success": True, "message": "Sample family tree loaded successfully"})
+
+@app.route("/api/migrate-sqlite", methods=["POST"])
+def migrate_sqlite():
+    db = _require_db()
+    count = migrate_from_sqlite(db)
+    if count == 0:
+        return (
+            jsonify(
+                {
+                    "success": False,
+                    "message": "No SQLite data found to migrate.",
+                }
+            ),
+            404,
+        )
+    return jsonify(
+        {
+            "success": True,
+            "message": f"Migrated {count} members from SQLite to MongoDB",
+            "count": count,
+        }
+    )
+
 
 @app.route("/api/stats", methods=["GET"])
 def get_stats():
-    conn = get_db()
-    cursor = conn.cursor()
-    
-    cursor.execute("SELECT COUNT(*) as total FROM members")
-    total = cursor.fetchone()["total"]
+    db = _require_db()
+    docs = list(db.members.find({}).sort("id", 1))
+    members = [serialize_member(d) for d in docs]
 
-    cursor.execute("SELECT COUNT(*) as males FROM members WHERE gender = 'Male'")
-    males = cursor.fetchone()["males"]
+    total = len(members)
+    males = sum(1 for m in members if m["gender"] == "Male")
+    females = sum(1 for m in members if m["gender"] == "Female")
+    others = sum(1 for m in members if m["gender"] == "Other")
+    living = sum(1 for m in members if m["alive"] == 1)
+    in_laws = sum(
+        1
+        for m in members
+        if m["relation"].lower().strip()
+        in {"son-in-law", "son in law", "daughter-in-law", "daughter in law"}
+    )
 
-    cursor.execute("SELECT COUNT(*) as females FROM members WHERE gender = 'Female'")
-    females = cursor.fetchone()["females"]
+    living_ages = [m for m in members if m["alive"] == 1 and m["age"] is not None]
+    avg_age = (
+        round(sum(m["age"] for m in living_ages) / len(living_ages), 1)
+        if living_ages
+        else None
+    )
+    oldest = max(living_ages, key=lambda m: m["age"]) if living_ages else None
+    youngest = min(living_ages, key=lambda m: m["age"]) if living_ages else None
 
-    cursor.execute("SELECT COUNT(*) as living FROM members WHERE alive = 1")
-    living = cursor.fetchone()["living"]
-
-    cursor.execute("""
-        SELECT COUNT(*) as in_laws FROM members 
-        WHERE LOWER(relation) IN ('son-in-law', 'son in law', 'daughter-in-law', 'daughter in law')
-    """)
-    in_laws = cursor.fetchone()["in_laws"]
-
-    conn.close()
-    return jsonify({
-        "success": True,
-        "stats": {
-            "total": total,
-            "males": males,
-            "females": females,
-            "living": living,
-            "deceased": total - living,
-            "in_laws": in_laws
+    return jsonify(
+        {
+            "success": True,
+            "stats": {
+                "total": total,
+                "males": males,
+                "females": females,
+                "others": others,
+                "living": living,
+                "deceased": total - living,
+                "in_laws": in_laws,
+                "generations": _compute_generations(members),
+                "avg_age": avg_age,
+                "oldest": {"name": oldest["name"], "age": oldest["age"]} if oldest else None,
+                "youngest": {"name": youngest["name"], "age": youngest["age"]} if youngest else None,
+            },
         }
-    })
+    )
+
+
+@app.route("/api/relationship", methods=["GET"])
+def get_relationship():
+    source_raw = request.args.get("from")
+    target_raw = request.args.get("to")
+    try:
+        source_id = int(source_raw)
+        target_id = int(target_raw)
+    except (TypeError, ValueError):
+        return jsonify({"success": False, "message": "Select two valid members."}), 400
+
+    db = _require_db()
+    members = [serialize_member(d) for d in db.members.find({})]
+    result = find_relationship_path(members, source_id, target_id)
+    return jsonify({"success": True, **result})
+
 
 @app.route("/api/export", methods=["GET"])
 def export_tree():
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM members ORDER BY id ASC")
-    rows = cursor.fetchall()
-    members = [dict(row) for row in rows]
-    conn.close()
+    db = _require_db()
+    docs = list(db.members.find({}).sort("id", 1))
+    export_rows = []
+    for doc in docs:
+        s = serialize_member(doc)
+        s.pop("mongo_id", None)
+        s.pop("age", None)
+        export_rows.append(s)
 
-    json_str = json.dumps(members, indent=2)
-    mem_file = io.BytesIO()
-    mem_file.write(json_str.encode("utf-8"))
+    json_str = json.dumps(export_rows, indent=2)
+    mem_file = io.BytesIO(json_str.encode("utf-8"))
     mem_file.seek(0)
-    return send_file(mem_file, as_attachment=True, download_name="family_tree_backup.json", mimetype="application/json")
+    return send_file(
+        mem_file,
+        as_attachment=True,
+        download_name="family_tree_mongodb_backup.json",
+        mimetype="application/json",
+    )
+
 
 @app.route("/api/import", methods=["POST"])
 def import_tree():
-    data = request.get_json() or []
-    if not isinstance(data, list):
-        return jsonify({"success": False, "message": "Invalid JSON format. Expected list of members."}), 400
+    payload = request.get_json(silent=True)
+    if isinstance(payload, dict) and isinstance(payload.get("members"), list):
+        data = payload["members"]
+    elif isinstance(payload, list):
+        data = payload
+    else:
+        return (
+            jsonify(
+                {
+                    "success": False,
+                    "message": "Invalid JSON format. Expected a list of members.",
+                }
+            ),
+            400,
+        )
 
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("DELETE FROM members")
-    cursor.execute("DELETE FROM sqlite_sequence WHERE name='members'")
+    db = _require_db()
+    docs = []
+    used_ids: set[int] = set()
+    next_fallback_id = 1
 
-    for m in data:
-        cursor.execute("""
-            INSERT INTO members (id, name, gender, relation, dob, dod, alive, related_id, photo_url, bio)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            m.get("id"),
-            m.get("name", "Unknown"),
-            m.get("gender", "Male"),
-            m.get("relation", "Member"),
-            m.get("dob", ""),
-            m.get("dod", ""),
-            m.get("alive", 1),
-            m.get("related_id"),
-            m.get("photo_url", ""),
-            m.get("bio", "")
-        ))
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        raw_id = item.get("id")
+        try:
+            mid = int(raw_id) if raw_id is not None else None
+        except (TypeError, ValueError):
+            mid = None
 
-    conn.commit()
-    conn.close()
-    return jsonify({"success": True, "message": f"Successfully imported {len(data)} members."})
+        if mid is None or mid in used_ids or mid <= 0:
+            while next_fallback_id in used_ids:
+                next_fallback_id += 1
+            mid = next_fallback_id
+
+        used_ids.add(mid)
+        next_fallback_id = max(next_fallback_id, mid + 1)
+
+        rel_id = _parse_related_id(item.get("related_id"))
+        if rel_id == mid:
+            rel_id = None
+
+        if not (item.get("name") or "").strip():
+            item = {**item, "name": f"Member {mid}"}
+
+        docs.append(build_member_document(item, mid, rel_id))
+
+    db.members.delete_many({})
+    if docs:
+        db.members.insert_many(docs)
+    sync_member_sequence(db)
+    return jsonify(
+        {
+            "success": True,
+            "message": f"Successfully imported {len(docs)} members.",
+            "count": len(docs),
+        }
+    )
+
 
 if __name__ == "__main__":
-    print("Starting Family Tree Server on http://127.0.0.1:5000")
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    port = int(os.getenv("PORT", "5000"))
+    debug = os.getenv("FLASK_DEBUG", "true").lower() == "true"
+    print(f"Starting Family Tree Server (MongoDB) on http://127.0.0.1:{port}")
+    app.run(host="0.0.0.0", port=port, debug=debug)

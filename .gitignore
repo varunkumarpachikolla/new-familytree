@@ -1,6 +1,7 @@
 ﻿__pycache__/
 *.pyc
 *.pyo
+.pytest_cache/
 instance/
 .env
 .DS_Store

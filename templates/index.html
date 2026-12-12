@@ -1,13 +1,15 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Family Tree Heritage & Genealogy</title>
-    <!-- Fonts and Icons -->
+    <meta name="description" content="Interactive Family Tree Heritage & Genealogy Web Application">
+    <meta name="theme-color" content="#0f172a">
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop stop-color='%236366f1'/%3E%3Cstop offset='1' stop-color='%23a855f7'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='16' fill='url(%23g)'/%3E%3Cpath d='M32 12c-8 0-14 6-14 13 0 5 3 9 7 11v10h-6v6h26v-6h-6V36c4-2 7-6 7-11 0-7-6-13-14-13z' fill='%23fff'/%3E%3C/svg%3E">
+    <title>Family Tree Explorer</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
     <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
 </head>
@@ -20,7 +22,7 @@
             </div>
             <div>
                 <h1 class="app-title">Family Tree Explorer</h1>
-                <p class="app-subtitle">Powered by Python & SQLite Database</p>
+                <p class="app-subtitle">Interactive Family Heritage &amp; Genealogy</p>
             </div>
         </div>
 
@@ -42,39 +44,111 @@
                 <i class="fa-solid fa-ring"></i>
                 <span>In-Laws: <strong id="stat-inlaws">0</strong></span>
             </div>
+            <div class="stat-pill generation">
+                <i class="fa-solid fa-layer-group"></i>
+                <span>Generations: <strong id="stat-generations">0</strong></span>
+            </div>
+            <div class="stat-pill age" title="Average age of living members with known birth dates">
+                <i class="fa-solid fa-hourglass-half"></i>
+                <span>Avg Age: <strong id="stat-avgage">—</strong></span>
+            </div>
         </div>
 
         <div class="header-actions">
             <button class="btn btn-primary" id="btn-open-add">
                 <i class="fa-solid fa-user-plus"></i> Add Member
             </button>
-            <button class="btn btn-secondary" id="btn-sample-tree" title="Load sample 3-generation family">
-                <i class="fa-solid fa-wand-magic-sparkles"></i> Load Sample
+            <button class="btn btn-secondary" id="btn-open-relfinder" title="Find how two members are related">
+                <i class="fa-solid fa-diagram-project"></i> Relate
             </button>
-            <button class="btn btn-outline" id="btn-export" title="Export database as JSON">
+            <button class="btn btn-secondary" id="btn-sample-tree" title="Load sample 3-generation family">
+                <i class="fa-solid fa-wand-magic-sparkles"></i> Sample
+            </button>
+            <button class="btn btn-outline" id="btn-import" title="Import JSON backup">
+                <i class="fa-solid fa-upload"></i> Import
+            </button>
+            <input type="file" id="import-file-input" accept=".json,application/json" hidden>
+            <button class="btn btn-outline" id="btn-export" title="Export family tree as JSON">
                 <i class="fa-solid fa-download"></i> Backup
             </button>
+            <button class="btn btn-outline" id="btn-theme-toggle" title="Toggle Light / Dark Theme" aria-label="Toggle theme">
+                <i class="fa-solid fa-sun"></i>
+            </button>
+            <button class="btn btn-outline" id="btn-print" title="Print or save tree as PDF">
+                <i class="fa-solid fa-print"></i>
+            </button>
             <button class="btn btn-danger-outline" id="btn-clear-tree" title="Clear all data">
-                <i class="fa-solid fa-trash-can"></i> Clear
+                <i class="fa-solid fa-trash-can"></i>
             </button>
         </div>
     </header>
 
-    <!-- Toolbar / Search & Zoom Controls -->
+    <!-- Toolbar / Search, Filters, View Mode & Zoom Controls -->
     <div class="toolbar-container">
-        <div class="search-box">
-            <i class="fa-solid fa-magnifying-glass"></i>
-            <input type="text" id="tree-search" placeholder="Search members by name, relation, or details...">
-            <button id="search-clear-btn" class="search-clear hidden">&times;</button>
+        <div class="toolbar-left">
+            <div class="view-switcher" role="tablist">
+                <button class="view-tab active" id="view-tree-btn" data-view="tree">
+                    <i class="fa-solid fa-sitemap"></i> Tree View
+                </button>
+                <button class="view-tab" id="view-table-btn" data-view="table">
+                    <i class="fa-solid fa-table-list"></i> Directory
+                </button>
+            </div>
+
+            <div class="search-box">
+                <i class="fa-solid fa-magnifying-glass"></i>
+                <input type="text" id="tree-search" placeholder="Search name, relation, occupation, location... ( / )">
+                <button id="search-clear-btn" class="search-clear hidden" aria-label="Clear search">&times;</button>
+            </div>
+
+            <div class="filter-group">
+                <select id="filter-gender" class="filter-select" aria-label="Filter by gender">
+                    <option value="">All Genders</option>
+                    <option value="Male">Male</option>
+                    <option value="Female">Female</option>
+                    <option value="Other">Other</option>
+                </select>
+                <select id="filter-status" class="filter-select" aria-label="Filter by life status">
+                    <option value="">All Status</option>
+                    <option value="1">Living</option>
+                    <option value="0">Deceased</option>
+                </select>
+            </div>
         </div>
 
-        <div class="zoom-controls">
+        <div class="zoom-controls" id="zoom-controls">
             <button class="zoom-btn" id="zoom-in" title="Zoom In"><i class="fa-solid fa-plus"></i></button>
             <button class="zoom-btn" id="zoom-reset" title="Reset Zoom">100%</button>
             <button class="zoom-btn" id="zoom-out" title="Zoom Out"><i class="fa-solid fa-minus"></i></button>
             <button class="zoom-btn" id="tree-center" title="Center Tree"><i class="fa-solid fa-arrows-to-dot"></i></button>
         </div>
     </div>
+
+    <!-- Instant Quick-Add Bar -->
+    <form class="quick-add-bar" id="quick-add-form" autocomplete="off">
+        <span class="quick-add-label"><i class="fa-solid fa-bolt"></i> Instant Add</span>
+        <input type="text" id="qa-name" placeholder="Member full name..." required>
+        <select id="qa-relation" required>
+            <option value="Son">Son</option>
+            <option value="Daughter">Daughter</option>
+            <option value="Wife">Wife</option>
+            <option value="Husband">Husband</option>
+            <option value="Spouse">Spouse</option>
+            <option value="Father">Father</option>
+            <option value="Mother">Mother</option>
+            <option value="Brother">Brother</option>
+            <option value="Sister">Sister</option>
+            <option value="Son-in-law">Son-in-law</option>
+            <option value="Daughter-in-law">Daughter-in-law</option>
+        </select>
+        <select id="qa-related-id">
+            <option value="">Root / Independent</option>
+        </select>
+        <input type="date" id="qa-dob" title="Birth Date (optional)" aria-label="Birth Date">
+        <button type="submit" class="btn btn-primary btn-sm" id="qa-submit-btn">
+            <i class="fa-solid fa-plus"></i> Add Now
+        </button>
+    </form>
 
     <!-- Tree Viewport Canvas -->
     <main class="tree-viewport" id="tree-viewport">
@@ -83,6 +157,35 @@
         </div>
     </main>
 
+    <!-- Directory Table View -->
+    <section class="directory-view hidden" id="directory-view">
+        <div class="directory-card">
+            <div class="directory-header">
+                <h2><i class="fa-solid fa-address-book"></i> Family Directory (<span id="directory-count">0</span>)</h2>
+                <span class="directory-hint">Click any member row to view profile</span>
+            </div>
+            <div class="table-wrapper">
+                <table class="directory-table">
+                    <thead>
+                        <tr>
+                            <th>Member</th>
+                            <th>Relation</th>
+                            <th>Gen</th>
+                            <th>Birth / Age</th>
+                            <th>Occupation &amp; Location</th>
+                            <th>Connected To</th>
+                            <th>Status</th>
+                            <th>Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody id="directory-tbody">
+                        <!-- Dynamically populated -->
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </section>
+
     <!-- Add / Edit Member Modal -->
     <div class="modal-overlay" id="member-modal">
         <div class="modal-card">
@@ -90,7 +193,7 @@
                 <h3 id="modal-title"><i class="fa-solid fa-user-plus"></i> Add Family Member</h3>
                 <button class="modal-close" id="modal-close-btn">&times;</button>
             </div>
-            
+
             <form id="member-form" class="modal-form">
                 <input type="hidden" id="edit-member-id" value="">
 
@@ -115,7 +218,7 @@
                         <label for="form-relation">Relationship <span class="required">*</span></label>
                         <select id="form-relation" required>
                             <option value="">-- Select Relationship --</option>
-                            <optgroup label="Spouses & In-Laws">
+                            <optgroup label="Spouses &amp; In-Laws">
                                 <option value="Husband">Husband</option>
                                 <option value="Wife">Wife</option>
                                 <option value="Son-in-law">Son-in-law</option>
@@ -126,7 +229,7 @@
                                 <option value="Son">Son</option>
                                 <option value="Daughter">Daughter</option>
                             </optgroup>
-                            <optgroup label="Parents & Elders">
+                            <optgroup label="Parents &amp; Elders">
                                 <option value="Father">Father</option>
                                 <option value="Mother">Mother</option>
                             </optgroup>
@@ -147,8 +250,11 @@
 
                 <div class="form-row">
                     <div class="form-group flex-1">
-                        <label for="form-dob">Birth Date / Details</label>
-                        <input type="text" id="form-dob" placeholder="e.g. 1985-04-12 or 1985">
+                        <label for="form-dob">Birth Date</label>
+                        <div class="date-input-wrap">
+                            <input type="text" id="form-dob" placeholder="YYYY-MM-DD or YYYY">
+                            <input type="date" id="form-dob-picker" class="date-picker-btn" title="Pick exact birth date" aria-label="Pick exact birth date">
+                        </div>
                     </div>
 
                     <div class="form-group flex-1">
@@ -160,15 +266,41 @@
                     </div>
                 </div>
 
+                <div class="form-row hidden" id="form-dod-group">
+                    <div class="form-group flex-1">
+                        <label for="form-dod">Date of Passing</label>
+                        <div class="date-input-wrap">
+                            <input type="text" id="form-dod" placeholder="YYYY-MM-DD or YYYY">
+                            <input type="date" id="form-dod-picker" class="date-picker-btn" title="Pick date of passing" aria-label="Pick date of passing">
+                        </div>
+                    </div>
+                </div>
+
+                <div class="form-row">
+                    <div class="form-group flex-1">
+                        <label for="form-occupation">Occupation / Role</label>
+                        <input type="text" id="form-occupation" placeholder="e.g. Architect, Student">
+                    </div>
+                    <div class="form-group flex-1">
+                        <label for="form-location">Location / Birthplace</label>
+                        <input type="text" id="form-location" placeholder="e.g. Boston, MA">
+                    </div>
+                </div>
+
                 <div class="form-group">
-                    <label for="form-bio">Bio / Notes / Profession</label>
+                    <label for="form-photo-url">Photo URL (optional)</label>
+                    <input type="url" id="form-photo-url" placeholder="https://example.com/photo.jpg">
+                </div>
+
+                <div class="form-group">
+                    <label for="form-bio">Bio / Notes</label>
                     <textarea id="form-bio" rows="2" placeholder="e.g. Software architect, loved gardening and chess..."></textarea>
                 </div>
 
                 <div class="modal-footer">
-                    <button type="button" class="btn btn-secondary" id="modal-cancel-btn">Cancel</button>
+                    <button type="button" class="btn btn-secondary modal-cancel-style" id="modal-cancel-btn">Cancel</button>
                     <button type="submit" class="btn btn-primary" id="modal-save-btn">
-                        <i class="fa-solid fa-check"></i> Save to Database
+                        <i class="fa-solid fa-check"></i> Save Member
                     </button>
                 </div>
             </form>
@@ -188,10 +320,36 @@
         </div>
     </div>
 
+    <!-- Relationship Finder Modal -->
+    <div class="modal-overlay" id="relfinder-modal">
+        <div class="modal-card">
+            <div class="modal-header">
+                <h3><i class="fa-solid fa-diagram-project"></i> Relationship Finder</h3>
+                <button class="modal-close" id="relfinder-close-btn">&times;</button>
+            </div>
+            <div class="modal-form">
+                <p class="relfinder-desc">Select any two family members to discover how they are connected in the tree.</p>
+                <div class="form-row">
+                    <div class="form-group flex-1">
+                        <label for="rel-from">First Member</label>
+                        <select id="rel-from"></select>
+                    </div>
+                    <div class="form-group flex-1">
+                        <label for="rel-to">Second Member</label>
+                        <select id="rel-to"></select>
+                    </div>
+                </div>
+                <button type="button" class="btn btn-primary" id="btn-find-relationship">
+                    <i class="fa-solid fa-magnifying-glass-chart"></i> Find Connection
+                </button>
+                <div id="relfinder-result" class="relfinder-result hidden"></div>
+            </div>
+        </div>
+    </div>
+
     <!-- Toast Notification Container -->
     <div class="toast-container" id="toast-container"></div>
 
-    <!-- Application Script -->
     <script src="{{ url_for('static', filename='js/script.js') }}"></script>
 </body>
 </html>
